@@ -1,6 +1,7 @@
 import { useRef, useState, useCallback } from 'react'
 import useDownloads, { useDownloadsProps } from '~/hooks/useDownloads'
 import { extractFileName, formatBytes } from '~/lib/util'
+import { formatSpeed } from '../../app/utils/misc'
 import StyledSectionHeader from './StyledSectionHeader'
 import { IconAlertTriangle, IconX, IconLoader2, IconRefresh, IconExternalLink } from '@tabler/icons-react'
 import api from '~/lib/api'
@@ -8,13 +9,6 @@ import api from '~/lib/api'
 interface ActiveDownloadProps {
   filetype?: useDownloadsProps['filetype']
   withHeader?: boolean
-}
-
-function formatSpeed(bytesPerSec: number): string {
-  if (bytesPerSec <= 0) return '0 B/s'
-  if (bytesPerSec < 1024) return `${Math.round(bytesPerSec)} B/s`
-  if (bytesPerSec < 1024 * 1024) return `${(bytesPerSec / 1024).toFixed(1)} KB/s`
-  return `${(bytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`
 }
 
 type DownloadStatus = 'queued' | 'active' | 'stalled' | 'failed'
@@ -275,7 +269,9 @@ const ActiveDownloads = ({ filetype, withHeader = false }: ActiveDownloadProps) 
                       {status === 'queued' && (
                         <>
                           <div className="w-2 h-2 rounded-full bg-desert-stone" />
-                          <span className="text-xs text-text-muted">Waiting...</span>
+                          <span className="text-xs text-text-muted">
+                            {download.statusMessage ?? 'Waiting...'}
+                          </span>
                         </>
                       )}
                       {status === 'active' && (

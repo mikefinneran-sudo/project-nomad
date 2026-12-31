@@ -17,6 +17,9 @@ export const specResourceValidator = vine.object({
   // silently drop the field on manifest fetch and every gated download would go
   // out with no Authorization header and 401.
   auth: vine.enum(['nomad_app_key']).optional(),
+  // Former ids of a renamed resource (#1171). Declared for the same reason:
+  // stripped, an install would re-download content it already has after a rename.
+  previous_ids: vine.array(vine.string()).optional(),
 })
 
 // ---- ZIM Categories spec (versioned) ----
@@ -81,16 +84,20 @@ export const wikipediaSpecSchema = vine.object({
 // Display metadata only — deliberately NO `url` field. The ZIM bytes are resolved
 // through the entitlement Worker at install time (CreatorPackService), never from
 // this public catalog. See project_content_creator_packs.
+const CREATOR_PACK_ID_PART = /^[a-z0-9._-]+$/i
+
 export const creatorPacksSpecSchema = vine.object({
   spec_version: vine.string(),
   packs: vine.array(
     vine.object({
-      id: vine.string(),
+      // id/version/resource_id become a filename (`${id}_${version}.zim`) and DB
+      // keys, so a fetched manifest must not be able to smuggle path separators.
+      id: vine.string().regex(CREATOR_PACK_ID_PART),
       name: vine.string(),
       creator: vine.string(),
       description: vine.string(),
-      version: vine.string(),
-      resource_id: vine.string(),
+      version: vine.string().regex(CREATOR_PACK_ID_PART),
+      resource_id: vine.string().regex(CREATOR_PACK_ID_PART),
       video_count: vine.number().min(0),
       size_mb: vine.number().min(0),
       license_id: vine.string(),

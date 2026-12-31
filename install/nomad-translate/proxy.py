@@ -23,12 +23,12 @@ import re
 import sys
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import blocks
+import engine_check
 
 UPSTREAM = os.environ.get("KIWIX", "http://localhost:8090").rstrip("/")
 MODELS = Path(os.environ.get("MODELS", "/models"))
@@ -100,6 +100,12 @@ def available_languages() -> dict[str, str]:
 
 
 LANGS = available_languages()
+
+# Why translation is off on this box, or None. Set at startup by the engine
+# probe: on a CPU that cannot run Bergamot (no AVX, #1512) the import would kill
+# the proxy, so no language is offered and the library is forwarded untranslated.
+UNAVAILABLE: str | None = None
+
 # Part of every translated page's ETag, so a cached page from before a language
 # was added can never revalidate as unchanged.
 LANGS_TAG = "".join(sorted(LANGS)) or "none"
@@ -113,9 +119,8 @@ _models: dict[str, object] = {}
 def _bergamot():
     global _service
     if _service is None:
-        from bergamot import Service, ServiceConfig
-
-        _service = Service(ServiceConfig(numWorkers=WORKERS, logLevel="off"))
+        bergamot = engine_check.import_bergamot()
+        _service = bergamot.Service(bergamot.ServiceConfig(numWorkers=WORKERS, logLevel="off"))
     return _service
 
 
@@ -126,10 +131,9 @@ def model(pair: str):
 
 
 def translate_blocks(pair: str, jobs: list[str]) -> list[str]:
-    from bergamot import ResponseOptions, VectorString
-
-    options = ResponseOptions(HTML=True)
-    responses = _bergamot().translate(model(pair), VectorString(jobs), options)
+    bergamot = engine_check.import_bergamot()
+    options = bergamot.ResponseOptions(HTML=True)
+    responses = _bergamot().translate(model(pair), bergamot.VectorString(jobs), options)
     return [r.target.text for r in responses]
 
 
@@ -181,7 +185,7 @@ def build_bar(lang: str, status: str) -> str:
 
 def rewrite(body: str, lang: str) -> str:
     """Translate block text in place and inject the control."""
-    status = "not translated"
+    status = f"translation unavailable: {UNAVAILABLE}" if UNAVAILABLE else "not translated"
 
     if lang:
         started = time.time()
@@ -225,22 +229,9 @@ class Handler(BaseHTTPRequestHandler):
         return value if value in LANGS else ""
 
     def do_GET(self, body_only: bool = False):
-        # Setting the language via a URL makes a given language linkable and
-        # bookmarkable rather than only reachable by clicking the control.
-        if self.path.startswith("/nomad-lang"):
-            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            code = query.get("set", [""])[0]
-            code = code if code in LANGS else ""
-            target = query.get("to", ["/viewer"])[0]
-            # Only same-origin paths. Without this the proxy is an open
-            # redirector that any page could bounce a user through.
-            if not target.startswith("/") or target.startswith("//"):
-                target = "/viewer"
-            self.send_response(302)
-            self.send_header("Set-Cookie", f"{COOKIE}={code}; Path=/; Max-Age=31536000; SameSite=Lax")
-            self.send_header("Location", target)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
+        # Without the slash, "@host" would extend the upstream's host instead of its path.
+        if not self.path.startswith("/"):
+            self.send_error(400)
             return
 
         request = urllib.request.Request(UPSTREAM + self.path, method="GET")
@@ -325,17 +316,30 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     if LANGS:
-        print(
-            f"nomad-translate: {len(LANGS)} languages available "
-            f"({', '.join(sorted(LANGS))})",
-            flush=True,
-        )
-    else:
-        print(
-            "nomad-translate: no models found, forwarding the library untranslated",
-            file=sys.stderr,
-            flush=True,
-        )
+        UNAVAILABLE = engine_check.check_engine()
+        if UNAVAILABLE:
+            LANGS = {}
+            LANGS_TAG = "none"
+            print(
+                f"nomad-translate: translation disabled, {UNAVAILABLE}; "
+                "forwarding the library untranslated",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    if not UNAVAILABLE:
+        if LANGS:
+            print(
+                f"nomad-translate: {len(LANGS)} languages available "
+                f"({', '.join(sorted(LANGS))})",
+                flush=True,
+            )
+        else:
+            print(
+                "nomad-translate: no models found, forwarding the library untranslated",
+                file=sys.stderr,
+                flush=True,
+            )
 
     print(f"nomad-translate: listening on 0.0.0.0:{PORT} -> {UPSTREAM}", flush=True)
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

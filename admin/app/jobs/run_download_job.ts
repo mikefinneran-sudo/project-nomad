@@ -1,7 +1,11 @@
 import { Job, UnrecoverableError } from 'bullmq'
 import { RunDownloadJobParams, DownloadProgressData } from '../../types/downloads.js'
 import { QueueService } from '#services/queue_service'
-import { doResumableDownload, GatedContentAuthError } from '../utils/downloads.js'
+import {
+  doResumableDownload,
+  GatedContentAuthError,
+  InsufficientDiskSpaceError,
+} from '../utils/downloads.js'
 import { createHash } from 'crypto'
 import { DockerService } from '#services/docker_service'
 import { ZimService } from '#services/zim_service'
@@ -11,6 +15,7 @@ import { OllamaService } from '#services/ollama_service'
 import { EmbedFileJob } from './embed_file_job.js'
 import { basename, join, resolve, sep } from 'node:path'
 import { ZIM_STORAGE_PATH } from '../utils/fs.js'
+import { filenameBelongsToResource } from '../utils/resource_aliases.js'
 
 /** Maps live under `<cwd>/storage/maps/pmtiles`; no shared constant exists. */
 const MAP_STORAGE_PATH = '/storage/maps'
@@ -26,7 +31,8 @@ const MAP_STORAGE_PATH = '/storage/maps'
 function isSafeOldContentPath(
   oldFilePath: string,
   resourceId: string,
-  filetype: string
+  filetype: string,
+  previousIds: string[] = []
 ): boolean {
   const root =
     filetype === 'zim'
@@ -34,10 +40,14 @@ function isSafeOldContentPath(
       : join(process.cwd(), MAP_STORAGE_PATH)
   const resolved = resolve(oldFilePath)
   if (!resolved.startsWith(root + sep)) return false
-  return basename(resolved).startsWith(`${resourceId}_`)
+  // A renamed resource's previous file still carries its former id (#1171).
+  return filenameBelongsToResource(basename(resolved), [resourceId, ...previousIds])
 }
 
 export class RunDownloadJob {
+  /** Prefix of the failure reason for a user cancel; the worker uses it to tell cancels apart */
+  static readonly CANCELLED_PREFIX = 'Download cancelled: '
+
   static get queue() {
     return 'downloads'
   }
@@ -127,7 +137,7 @@ export class RunDownloadJob {
           })
           lastKnownProgress = { downloadedBytes: progress.downloadedBytes, totalBytes: progress.totalBytes }
         },
-        async onComplete(url) {
+        async onComplete(url, _path, { alreadyComplete }) {
           // The previous file recorded for this resource (if any). Hoisted out of
           // the metadata block below so the ZIM branch can decide whether this
           // download is a content UPDATE (replacing a prior file) vs a fresh
@@ -185,7 +195,25 @@ export class RunDownloadJob {
               // replaced resource's own previous file — never another resource's
               // file, even if the InstalledResource row is stale/malformed.
               if (oldFilePath && oldFilePath !== filepath) {
-                if (isSafeOldContentPath(oldFilePath, resourceMetadata.resource_id, filetype)) {
+                let previousIds: string[] = []
+                if (filetype === 'zim') {
+                  try {
+                    const { default: CollectionManifest } = await import('#models/collection_manifest')
+                    const { buildPreviousIdMap, previousIdsFor } = await import(
+                      '../utils/resource_aliases.js'
+                    )
+                    const manifest = await CollectionManifest.find('zim_categories')
+                    previousIds = previousIdsFor(
+                      resourceMetadata.resource_id,
+                      buildPreviousIdMap(manifest?.spec_data as any)
+                    )
+                  } catch {
+                    // No cached spec: fall back to the current-id check only.
+                  }
+                }
+                if (
+                  isSafeOldContentPath(oldFilePath, resourceMetadata.resource_id, filetype, previousIds)
+                ) {
                   try {
                     await deleteFileIfExists(oldFilePath)
                     console.log(`[RunDownloadJob] Deleted old file: ${oldFilePath}`)
@@ -234,7 +262,7 @@ export class RunDownloadJob {
                     const outcome = await ragService.reconcileReplacedContentFile({
                       oldFilePath: oldFilePath!,
                       newFilePath: filepath,
-                      fileName: url.split('/').pop() || '',
+                      fileName: basename(filepath),
                     })
                     console.log(
                       `[RunDownloadJob] KB reconciliation for replaced ${filepath}: ${outcome}`
@@ -272,10 +300,12 @@ export class RunDownloadJob {
                         error
                       )
                     }
-                  } else {
+                  } else if (!alreadyComplete) {
+                    // An alreadyComplete file may already be mid-index from its first finish, and a
+                    // second dispatch would start a duplicate chain. If it never got indexed, Sync recovers it.
                     try {
                       await EmbedFileJob.dispatch({
-                        fileName: url.split('/').pop() || '',
+                        fileName: basename(filepath),
                         filePath: filepath,
                       })
                     } catch (error) {
@@ -314,13 +344,17 @@ export class RunDownloadJob {
       // can also abort the stream, and those should be retried with backoff.
       // Check both the flag (Redis poll) and abort reason (in-process cancel).
       if (userCancelled || abortController.signal.reason === 'user-cancel') {
-        throw new UnrecoverableError(`Download cancelled: ${error.message}`)
+        throw new UnrecoverableError(`${RunDownloadJob.CANCELLED_PREFIX}${error.message}`)
       }
       // A rejected entitlement is permanent - this build either has the key or it
       // doesn't. Left as a plain Error it consumes all 10 attempts with exponential
       // backoff from 30s, so the job reads `delayed` for ~4h15m and the user sees a
       // stuck download instead of the message above.
       if (error instanceof GatedContentAuthError) {
+        throw new UnrecoverableError(error.message)
+      }
+      // Retrying won't free space; fail now with the reason shown on the downloads page
+      if (error instanceof InsufficientDiskSpaceError || error?.code === 'ENOSPC') {
         throw new UnrecoverableError(error.message)
       }
       throw error
