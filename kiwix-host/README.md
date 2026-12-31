@@ -1,30 +1,82 @@
-# Kiwix library host (Mac mini)
+# Kiwix library host on the Mac mini
 
-Serves the ZIMs in `~/NAS/archives/project-nomad-data` at http://192.168.68.174:8090
-with a grouped index page and A–Z appendix. Everything lives in `~/kiwix` on the mini.
+Native arm64 Kiwix Tools **3.8.2** serves the NAS library at
+http://192.168.68.174:8090. The SMB data lives at
+`~/NAS/archives/project-nomad-data/<folder>/*.zim`. The mini keeps the binaries,
+library XML, index, update state, and logs in `~/kiwix`.
 
-| File | Role |
-|------|------|
-| `build_kiwix_index.py` | Builds `index.html` (sections by NAS folder + A–Z appendix) |
-| `sync-library.sh` | Runs inside the container: adds new ZIMs to `library.xml`, drops missing ones |
-| `nightly.sh` | 02:30 daily: sync, rebuild index, open every book, restart if hung. Log: `~/kiwix/logs/nightly.log` |
-| `watchdog.sh` | Every 5 min: restarts the server after two failed checks. Log: `~/kiwix/logs/watchdog.log` |
+Docker could list the SMB files but returned error 9 when reading them.
+Native 3.8.2 opened all 55 books on the NAS. Kiwix Tools 4.0 refused the
+existing library XML, so keep both binaries on 3.8.2.
 
-## Install / reinstall on the mini
+| Path | Purpose |
+| --- | --- |
+| `~/kiwix/bin382/kiwix-serve` | Native server run by `com.waltersignal.kiwix-serve` on port 8090 |
+| `~/kiwix/bin382/kiwix-manage` | Adds and removes entries in the native library |
+| `~/kiwix/library-nas-native.xml` | Curated book list with absolute paths or paths relative to `~/kiwix` |
+| `~/kiwix/index.html` | Grouped index and A–Z book list |
+| `~/kiwix/updates.json` | Pending replacements, quarantined editions, and the last check |
+| `~/kiwix/logs/` | Server, nightly, and watchdog logs |
+
+## Install on the mini
+
+1. Mount the Nomad SMB share under `~/NAS` and confirm that it contains
+   `archives/project-nomad-data`. Keep the ZIMs in their existing NAS folders.
+2. Use the existing arm64 Kiwix Tools 3.8.2 bundle, or obtain the macOS arm64
+   3.8.2 release from the [Kiwix Tools release directory](https://download.kiwix.org/release/kiwix-tools/).
+   Extract the release and put `kiwix-serve`, `kiwix-manage`, and any runtime
+   files shipped with the binaries under `~/kiwix/bin382`. Confirm the version
+   with `~/kiwix/bin382/kiwix-serve --version`.
+3. On the mini, run the following from the repository root.
+
+   ```bash
+   mkdir -p ~/kiwix/bin382 ~/kiwix/logs ~/Library/LaunchAgents
+   cp kiwix-host/{health,nightly,watchdog}.sh ~/kiwix/
+   cp kiwix-host/{update_books,build_kiwix_index}.py ~/kiwix/
+   cp kiwix-host/com.waltersignal.kiwix-*.plist ~/Library/LaunchAgents/
+   ```
+
+4. Keep the existing `~/kiwix/library-nas-native.xml` and `~/kiwix/index.html`.
+   For a fresh library, add each selected NAS book by explicit path and leave
+   TED books out. The command format is
+   `~/kiwix/bin382/kiwix-manage ~/kiwix/library-nas-native.xml add /absolute/path/to/book.zim`.
+   Create a starter `index.html` before starting the server if there is no
+   existing copy.
+5. Install Python 3.9 or newer on the launch scripts' PATH. The plist paths
+   use the mini's `waltersignal2` account. Adjust the absolute paths if
+   installing under a different account. Load the native server and the two
+   existing maintenance agents from the logged-in account. If replacing loaded
+   plist definitions, boot them out first.
+
+   ```bash
+   for job in kiwix-serve kiwix-watchdog kiwix-nightly; do
+     launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.waltersignal.$job.plist"
+   done
+   ```
+
+The server can take up to 40 seconds to answer after launch. Health and book
+checks use a 60-second timeout because initial reads over SMB are slow. Nightly
+maintenance runs at 02:30. It checks the mount and server, updates editions,
+rebuilds the index, restarts for an index content change, and checks book links.
+The watchdog checks every five minutes and restarts after two consecutive
+failures. Both scripts guard against a missing or empty library.
+
+## Check and update editions
 
 ```bash
-scp kiwix-host/*.sh kiwix-host/*.py macmini:kiwix/
-scp kiwix-host/*.plist macmini:Library/LaunchAgents/
-ssh macmini 'for p in kiwix-watchdog kiwix-nightly; do launchctl bootout gui/$(id -u)/com.waltersignal.$p 2>/dev/null; launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.waltersignal.$p.plist; done'
+python3 ~/kiwix/update_books.py --check
+python3 ~/kiwix/update_books.py --only BOOK_NAME
 ```
 
-Server container (recreate only if missing):
+Use the filename prefix before the edition date as `BOOK_NAME`. Repeat
+`--only` to select multiple titles. The updater uses the XML to select books and
+handles one edition at a time, smallest first. It reserves 100 GB of free space
+on the NAS and streams into `<file>.zim.part` in the book's folder. It resumes by
+byte range, checks the publisher's byte count and SHA-256, and renames the part
+in place. If the mirror lacks a file, the updater tries `download.kiwix.org`.
 
-```bash
-docker run -d --name kiwix --restart unless-stopped -p 8090:8080 \
-  -v ~/NAS/archives/project-nomad-data:/data:ro -v ~/kiwix:/library \
-  ghcr.io/kiwix/kiwix-serve:3.7.0 --library --monitorLibrary \
-  --customIndex /library/index.html /library/library.xml
-```
-
-Do not mount anything at `/lib` in the container; it hides the image's C library.
+The updater retires the old edition after the verified replacement returns
+HTTP 200. If adding or opening a replacement fails, it opens the old edition
+as a control. A successful control allows quarantine as `.zim.bad`. A failed
+control stops the run with both copies preserved for the next attempt.
+A newer publisher edition clears the superseded quarantine.
