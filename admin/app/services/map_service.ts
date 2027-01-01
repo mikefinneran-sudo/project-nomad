@@ -18,10 +18,12 @@ import urlJoin from 'url-join'
 import { RunDownloadJob } from '#jobs/run_download_job'
 import { RunExtractPmtilesJob } from '#jobs/run_extract_pmtiles_job'
 import logger from '@adonisjs/core/services/logger'
-import { assertNotPrivateUrl } from '#validators/common'
+import { assertNotPrivateUrl, ssrfSafeRequestOptions } from '#validators/common'
+import { filenameFromUrl, resolveInside } from '../utils/remote_filename.js'
 import InstalledResource from '#models/installed_resource'
 import { CollectionManifestService } from './collection_manifest_service.js'
 import { decideSupersededDeletion } from '../utils/superseded_resource.js'
+import { isExecTimeout } from '../utils/exec_timeout.js'
 import type { CollectionWithStatus, MapsSpec } from '../../types/collections.js'
 import type { Country, CountryCode, CountryGroup, MapExtractPreflight } from '../../types/maps.js'
 import {
@@ -41,7 +43,15 @@ import { tmpdir } from 'os'
 import { promisify } from 'util'
 
 const execFileAsync = promisify(execFile)
-const DRY_RUN_TIMEOUT_MS = 60_000
+
+/** The size estimate ran past its time limit, as opposed to failing outright. */
+export class MapPreflightTimeoutError extends Error {}
+/** The caller abandoned the size estimate (e.g. the browser moved on), so the child was killed. */
+export class MapPreflightAbortedError extends Error {}
+// Estimating a selection reads the planet archive's directory for every tile in
+// it, so the time scales with land area: Canada alone took 41 s and US+CA+MX 61 s
+// on a fast box (#1258). Sized far above that so a slower box still finishes.
+const DRY_RUN_TIMEOUT_MS = 10 * 60_000
 const DRY_RUN_MAX_BUFFER = 256 * 1024
 // Real extract of z0-5 world tiles; generous to tolerate slow/metered links
 // since a failure leaves the map grey for uncovered regions.
@@ -79,7 +89,11 @@ export class MapService implements IMapService {
   private readonly baseDirPath = join(process.cwd(), this.mapStoragePath)
   private baseAssetsExistCache: boolean | null = null
   private worldBasemapReady = false
-  private worldBasemapInFlight: Promise<void> | null = null
+  // Process-wide rather than per instance: controllers get a fresh MapService per request,
+  // so easy setup's parallel collection downloads, or a /maps visit landing at the same
+  // moment, would otherwise each download the tarball and extract the basemap.
+  private static baseAssetFilesInFlight: Promise<boolean> | null = null
+  private static worldBasemapInFlight: Promise<void> | null = null
 
   async listRegions() {
     const files = (await this.listAllMapStorageItems()).filter(
@@ -147,6 +161,14 @@ export class MapService implements IMapService {
 
     if (toDownload.length === 0) return null
 
+    // Collections are downloaded while online (often from easy setup, before anyone opens
+    // /maps), so provision the base assets and world basemap now too. Otherwise a box that
+    // goes offline next shows a grey map outside the downloaded regions (#1030). Not
+    // awaited: a failure leaves the lazy path on /maps and the Download Base Map action.
+    this.ensureBaseAssets().catch((err) => {
+      logger.warn(`[MapService] Base map provisioning for collection ${slug} failed: ${err}`)
+    })
+
     const downloadFilenames: string[] = []
 
     for (const resource of toDownload) {
@@ -163,21 +185,22 @@ export class MapService implements IMapService {
         continue
       }
 
-      const filename = resource.url.split('/').pop()
+      const filename = filenameFromUrl(resource.url, '.pmtiles')
       if (!filename) {
         logger.warn(`[MapService] Could not determine filename from URL ${resource.url}, skipping.`)
         continue
       }
 
       downloadFilenames.push(filename)
-      const filepath = join(process.cwd(), this.mapStoragePath, 'pmtiles', filename)
+      const filepath = resolveInside(join(process.cwd(), this.mapStoragePath, 'pmtiles'), filename)
 
       await RunDownloadJob.dispatch({
         url: resource.url,
         filepath,
         timeout: 30000,
         allowedMimeTypes: PMTILES_MIME_TYPES,
-        forceNew: true,
+        // forceNew: false so retries resume partial downloads
+        forceNew: false,
         filetype: 'map',
         title: (resource as any).title || undefined,
         resourceMetadata: {
@@ -194,7 +217,7 @@ export class MapService implements IMapService {
   async downloadRemoteSuccessCallback(urls: string[], _: boolean) {
     // Create InstalledResource entries for downloaded map files
     for (const url of urls) {
-      const filename = url.split('/').pop()
+      const filename = filenameFromUrl(url)
       if (!filename) continue
 
       const parsed = CollectionManifestService.parseMapFilename(filename)
@@ -242,7 +265,7 @@ export class MapService implements IMapService {
               `[MapService] Removed superseded ${parsed.resource_id} file: ${decision.path}`
             )
           } catch (err) {
-            logger.warn(`[MapService] Failed to remove superseded file ${decision.path}:`, err)
+            logger.warn({ err: err }, `[MapService] Failed to remove superseded file ${decision.path}`)
           }
         } else if (decision.reason !== 'first_install' && decision.reason !== 'same_file') {
           logger.info(
@@ -250,14 +273,16 @@ export class MapService implements IMapService {
           )
         }
       } catch (error) {
-        logger.error(`[MapService] Failed to create InstalledResource for ${filename}:`, error)
+        logger.error({ err: error }, `[MapService] Failed to create InstalledResource for ${filename}`)
       }
     }
   }
 
   async downloadRemote(url: string): Promise<{ filename: string; jobId?: string }> {
-    const parsed = new URL(url)
-    if (!parsed.pathname.endsWith('.pmtiles')) {
+    // Name the file from the decoded pathname only (never ?query/#fragment), and
+    // re-check the extension on that name.
+    const filename = filenameFromUrl(url, '.pmtiles')
+    if (!filename) {
       throw new Error(`Invalid PMTiles file URL: ${url}. URL must end with .pmtiles`)
     }
 
@@ -266,12 +291,7 @@ export class MapService implements IMapService {
       throw new Error(`Download already in progress for URL ${url}`)
     }
 
-    const filename = url.split('/').pop()
-    if (!filename) {
-      throw new Error('Could not determine filename from URL')
-    }
-
-    const filepath = join(process.cwd(), this.mapStoragePath, 'pmtiles', filename)
+    const filepath = resolveInside(join(process.cwd(), this.mapStoragePath, 'pmtiles'), filename)
 
 
     // First, ensure base assets are present - regions depend on them
@@ -294,7 +314,8 @@ export class MapService implements IMapService {
       filepath,
       timeout: 30000,
       allowedMimeTypes: PMTILES_MIME_TYPES,
-      forceNew: true,
+      // forceNew: false so retries resume partial downloads
+      forceNew: false,
       filetype: 'map',
       resourceMetadata,
     })
@@ -316,19 +337,15 @@ export class MapService implements IMapService {
   ): Promise<{ filename: string; size: number } | { message: string }> {
     try {
       assertNotPrivateUrl(url)
-      const parsed = new URL(url)
-      if (!parsed.pathname.endsWith('.pmtiles')) {
+      const filename = filenameFromUrl(url, '.pmtiles')
+      if (!filename) {
         throw new Error(`Invalid PMTiles file URL: ${url}. URL must end with .pmtiles`)
       }
 
-      const filename = url.split('/').pop()
-      if (!filename) {
-        throw new Error('Could not determine filename from URL')
-      }
-
-      // Perform a HEAD request to get the content length
+      // Perform a HEAD request to get the content length. Resolved addresses and
+      // every redirect hop are re-checked against the SSRF guard.
       const { default: axios } = await import('axios')
-      const response = await axios.head(url)
+      const response = await axios.head(url, { ...ssrfSafeRequestOptions, timeout: 15000 })
 
       if (response.status !== 200) {
         throw new Error(`Failed to fetch file info: ${response.status} ${response.statusText}`)
@@ -440,18 +457,36 @@ export class MapService implements IMapService {
    */
   private async ensureWorldBasemap(): Promise<void> {
     if (this.worldBasemapReady) return
-    if (this.worldBasemapInFlight) return this.worldBasemapInFlight
-    this.worldBasemapInFlight = this._setupWorldBasemap().finally(() => {
-      this.worldBasemapInFlight = null
-    })
-    return this.worldBasemapInFlight
+    if (!MapService.worldBasemapInFlight) {
+      MapService.worldBasemapInFlight = this._setupWorldBasemap().finally(() => {
+        MapService.worldBasemapInFlight = null
+      })
+    }
+    // _setupWorldBasemap() throws on failure, so reaching here means the file is in place,
+    // including when another instance ran the extract.
+    await MapService.worldBasemapInFlight
+    this.worldBasemapReady = true
   }
 
   /** Download the style/sprite/font base assets if missing. Does not touch the world basemap. */
   private async ensureBaseAssetFiles(): Promise<boolean> {
     const exists = await this.checkBaseAssetsExist()
     if (exists) return true
-    return this.downloadBaseAssets()
+    if (!MapService.baseAssetFilesInFlight) {
+      // Return false on failure so callers show their "assets missing" state instead of a 500.
+      MapService.baseAssetFilesInFlight = this.downloadBaseAssets()
+        .catch((err) => {
+          logger.warn(`[MapService] Base asset download failed: ${err}`)
+          return false
+        })
+        .finally(() => {
+          MapService.baseAssetFilesInFlight = null
+        })
+    }
+    const downloaded = await MapService.baseAssetFilesInFlight
+    // This instance cached `false` above; downloadBaseAssets() only updates its own instance.
+    if (downloaded) this.baseAssetsExistCache = true
+    return downloaded
   }
 
   private async _setupWorldBasemap(): Promise<void> {
@@ -706,22 +741,34 @@ export class MapService implements IMapService {
     return CountriesService.getInstance().listGroups()
   }
 
-  async extractPreflight(params: {
-    countries: CountryCode[]
-    maxzoom?: number
-  }): Promise<MapExtractPreflight> {
+  /**
+   * @param signal Aborting it kills the pmtiles child. Pass one tied to the HTTP
+   *   request so an estimate the browser abandoned stops reading the remote archive
+   *   instead of running out the full timeout.
+   */
+  async extractPreflight(
+    params: {
+      countries: CountryCode[]
+      maxzoom?: number
+    },
+    signal?: AbortSignal
+  ): Promise<MapExtractPreflight> {
     this.validateMaxzoom(params.maxzoom)
     const countries = await CountriesService.getInstance().resolveCodes(params.countries)
     const regionFilepath = await CountriesService.getInstance().writeRegionFile(countries)
     const info = await this.getGlobalMapInfo()
-    return this.runDryRun(info, regionFilepath, params.maxzoom)
+    return this.runDryRun(info, regionFilepath, params.maxzoom, signal)
   }
 
   private async runDryRun(
     info: { url: string; date: string; key: string },
     regionFilepath: string,
-    maxzoom?: number
+    maxzoom?: number,
+    signal?: AbortSignal
   ): Promise<MapExtractPreflight> {
+    if (signal?.aborted) {
+      throw new MapPreflightAbortedError('Size estimate cancelled before it started')
+    }
     const dryRunOutput = join(tmpdir(), `pmtiles-dry-run-${randomBytes(6).toString('hex')}.pmtiles`)
     const args = buildPmtilesExtractArgs({
       sourceUrl: info.url,
@@ -737,10 +784,22 @@ export class MapService implements IMapService {
       const result = await execFileAsync(PMTILES_BINARY_PATH, args, {
         timeout: DRY_RUN_TIMEOUT_MS,
         maxBuffer: DRY_RUN_MAX_BUFFER,
+        signal,
       })
       stdout = result.stdout
       stderr = result.stderr
     } catch (err: any) {
+      // An abort rejects with an AbortError (code ABORT_ERR), which isExecTimeout
+      // already rejects. Catch it here so it doesn't fall through to the generic 500.
+      if (signal?.aborted || err?.code === 'ABORT_ERR') {
+        throw new MapPreflightAbortedError('Size estimate cancelled by the caller')
+      }
+      if (isExecTimeout(err)) {
+        throw new MapPreflightTimeoutError(
+          `Estimating the size of this selection took longer than ${DRY_RUN_TIMEOUT_MS / 60_000} minutes ` +
+            'and was stopped. Try fewer countries or a lower max zoom.'
+        )
+      }
       throw new Error(
         `pmtiles extract --dry-run failed: ${err.message}. stderr: ${err.stderr ?? ''}`
       )

@@ -1,41 +1,76 @@
 #!/bin/bash
-# Nightly library maintenance on the Mac mini (launchd: com.waltersignal.kiwix-nightly).
-# 1. Sync library.xml with the ZIMs on the NAS  2. Rebuild the index page
-# 3. Open every book's main page; restart the server if it stops answering.
+# Nightly maintenance via com.waltersignal.kiwix-nightly.
 set -uo pipefail
-export PATH="$HOME/.orbstack/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-
-KDIR="$HOME/kiwix"
-DATA="$HOME/NAS/archives/project-nomad-data"
-IMAGE="ghcr.io/kiwix/kiwix-serve:3.7.0"
-URL="http://localhost:8090"
-LOG="$KDIR/logs/nightly.log"
-mkdir -p "$KDIR/logs"
-exec >>"$LOG" 2>&1
+source "$(dirname "$0")/health.sh" || exit 1
+kiwix_config
+mkdir -p "$KDIR/logs" || exit 1
+exec >>"$KDIR/logs/nightly.log" 2>&1
 log() { echo "[$(date '+%F %T')] $*"; }
 
+restart_pending="$KDIR/.index-restart-pending"
+restart_index() {
+  log "Loading the rebuilt index"
+  kiwix_restart || { log "Server restart failed"; exit 1; }
+  local deadline=$((SECONDS + 60))
+  until kiwix_answers; do
+    if (( SECONDS >= deadline )); then
+      log "Server did not answer after index restart"
+      exit 1
+    fi
+    sleep 2
+  done
+  rm -f "$restart_pending" || exit 1
+}
+
 log "=== nightly start"
-if ! mount | grep -q " on $HOME/NAS "; then
-  log "NAS not mounted; skipping"; exit 1
+kiwix_nas_mounted || { log "NAS unavailable; skipping"; exit 1; }
+kiwix_library_ready || exit 1
+if ! kiwix_healthy; then
+  [[ -f "$restart_pending" ]] && restart_index && kiwix_healthy ||
+    { log "Server unhealthy; skipping update"; exit 1; }
 fi
 
-docker run --rm --name kiwix-sync --entrypoint sh \
-  -v "$DATA":/data:ro -v "$KDIR":/library "$IMAGE" /library/sync-library.sh \
-  | while read -r line; do log "$line"; done
+status=0
+if ! python3 -u "$KDIR/update_books.py" --library "$LIBRARY" --data "$DATA" --server "$URL"; then
+  log "Edition update failed"
+  status=1
+fi
+kiwix_library_ready || exit 1
 
-sleep 10  # let --monitorLibrary pick up library.xml changes
-python3 "$KDIR/build_kiwix_index.py" --library "$KDIR/library.xml" --server "$URL" --out "$KDIR/index.html" \
-  | while read -r line; do log "$line"; done
+index_tmp=$(mktemp "$KDIR/.index.XXXXXX") || exit 1
+trap 'rm -f "$index_tmp"' EXIT
+if ! python3 "$KDIR/build_kiwix_index.py" --library "$LIBRARY" --server "$URL" \
+    --out "$index_tmp" --updates "$KDIR/updates.json"; then
+  log "Index rebuild failed"
+  exit 1
+fi
 
-ok=0; bad=0
-for path in $(grep -oE 'href="/content/[^"]+"' "$KDIR/index.html" | sed 's/href="//; s/"$//' | sort -u); do
-  code=$(curl -s -o /dev/null -L --max-time 60 -w '%{http_code}' "$URL$path")
-  if [[ "$code" == 200 ]]; then ok=$((ok + 1)); else bad=$((bad + 1)); log "LINK $code $path"; fi
-done
+without_build_date() {
+  sed -E -e 's/( · built )[0-9]{4}-[0-9]{2}-[0-9]{2}( · <a href="#appendix">)/\1\2/' \
+    -e 's/(, checked )[0-9]{4}-[0-9]{2}-[0-9]{2}(<\/p>)/\1\2/' "$1"
+}
+
+if [[ ! -f "$KDIR/index.html" ]] ||
+    ! cmp -s <(without_build_date "$index_tmp") <(without_build_date "$KDIR/index.html"); then
+  chmod 644 "$index_tmp" && touch "$restart_pending" && mv -f "$index_tmp" "$KDIR/index.html" ||
+    { log "Could not publish the rebuilt index"; exit 1; }
+fi
+if [[ -f "$restart_pending" ]]; then
+  restart_index
+fi
+
+ok=0
+bad=0
+while IFS= read -r path; do
+  if code=$(curl -sS -o /dev/null -L --max-time 60 -w '%{http_code}' "$URL$path") &&
+      [[ "$code" == 200 ]]; then
+    ok=$((ok + 1))
+  else
+    bad=$((bad + 1))
+    log "LINK $code $path"
+  fi
+done < <(grep -oE 'href="/content/[^"]+"' "$KDIR/index.html" | sed 's/href="//; s/"$//' | sort -u)
 log "LINKS ok=$ok bad=$bad"
-
-if ! curl -sf -o /dev/null --max-time 20 "$URL/catalog/v2/entries?count=1"; then
-  log "server not answering after checks; restarting"
-  docker restart -t 10 kiwix >/dev/null
-fi
+if (( bad > 0 || ok == 0 )); then status=1; fi
 log "=== nightly done"
+exit "$status"

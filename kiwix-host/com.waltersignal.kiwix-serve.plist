@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.waltersignal.kiwix-serve</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/waltersignal2/kiwix/bin382/kiwix-serve</string>
+        <string>--port=8090</string>
+        <string>--library</string>
+        <string>--monitorLibrary</string>
+        <string>--customIndex</string>
+        <string>/Users/waltersignal2/kiwix/index.html</string>
+        <string>/Users/waltersignal2/kiwix/library-nas-native.xml</string>
+    </array>
+    <key>KeepAlive</key><true/>
+    <key>StandardOutPath</key><string>/Users/waltersignal2/kiwix/logs/serve.launchd.log</string>
+    <key>StandardErrorPath</key><string>/Users/waltersignal2/kiwix/logs/serve.launchd.log</string>
+</dict>
+</plist>

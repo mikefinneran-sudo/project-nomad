@@ -9,6 +9,24 @@ import { createWriteStream } from 'fs'
 import { rename } from 'fs/promises'
 import path from 'path'
 import logger from '@adonisjs/core/services/logger'
+import { ssrfSafeRequestOptions } from '../validators/common.js'
+import {
+  checkDownloadedSize,
+  DOWNLOAD_FREE_SPACE_HEADROOM_BYTES,
+  formatGiB,
+  hasRoomForDownload,
+  isMatchingResume,
+} from './download_integrity.js'
+import { statfs } from 'fs/promises'
+
+async function getFreeBytesAt(dir: string): Promise<number | null> {
+  try {
+    const stats = await statfs(dir)
+    return Number(stats.bavail) * Number(stats.bsize)
+  } catch {
+    return null
+  }
+}
 
 /**
  * A gated source rejected this install's credentials (401/403).
@@ -25,14 +43,35 @@ export class GatedContentAuthError extends Error {
   }
 }
 
+/** Not enough free disk space to finish a download (checked before writing any byte). */
+export class InsufficientDiskSpaceError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'InsufficientDiskSpaceError'
+  }
+}
+
 // Some upstream mirrors reject requests with a missing or generic User-Agent.
 // Notably, download.kiwix.org routes the large Wikimedia-family ZIMs (Wikipedia,
 // Wikiversity, Wikibooks — including the flagship full Wikipedia) to
 // dumps.wikimedia.org, which returns HTTP 403 for a default `axios/x` (or empty)
 // User-Agent per Wikimedia's UA policy. Identify ourselves descriptively so
 // those downloads succeed.
-const DOWNLOAD_HEADERS: Record<string, string> = {
-  'User-Agent': 'ProjectNOMAD/1.0 (+https://projectnomad.us)',
+//
+// Official release images identify as `ProjectNOMAD/1.0`. Any other build (a fork
+// or a source build) identifies as `ProjectNOMAD-Unofficial/1.0`, so upstreams
+// such as openFDA, Kiwix and Wikimedia can tell official traffic from fork
+// traffic, and a fork never speaks for the official project by accident. The
+// official signal is the app key CI bakes into release images (Dockerfile,
+// build-primary-image.yml). Keep the official string exactly as it is: upstreams
+// identify NOMAD traffic by it. Forks: please do not change the unofficial string
+// to the official one; "Project NOMAD" is a registered trademark (see FAQ.md).
+export const OFFICIAL_USER_AGENT = 'ProjectNOMAD/1.0 (+https://projectnomad.us)'
+export const UNOFFICIAL_USER_AGENT =
+  'ProjectNOMAD-Unofficial/1.0 (+https://github.com/Crosstalk-Solutions/project-nomad)'
+
+export function nomadUserAgent(): string {
+  return process.env.CREATOR_PACKS_APP_KEY ? OFFICIAL_USER_AGENT : UNOFFICIAL_USER_AGENT
 }
 
 /**
@@ -69,7 +108,7 @@ export async function doResumableDownload({
   }
 
   // Merge default headers with any caller-supplied headers (e.g. Creator Packs' Authorization)
-  const headers: Record<string, string> = { ...DOWNLOAD_HEADERS, ...requestHeaders }
+  const headers: Record<string, string> = { 'User-Agent': nomadUserAgent(), ...requestHeaders }
 
   // Get file info with HEAD request first. Gated sources (Creator Packs) require
   // the auth header on the HEAD too, or the probe 401s before the GET is reached.
@@ -79,6 +118,9 @@ export async function doResumableDownload({
       signal,
       timeout,
       headers,
+      // Every connection and redirect hop is re-checked: a URL that passed the up-front guard
+      // must not be able to redirect (or DNS-rebind) to loopback or cloud metadata
+      ...ssrfSafeRequestOptions,
     })
   } catch (error: any) {
     // A 401/403 from a gated source is not a network problem and the raw axios
@@ -115,9 +157,12 @@ export async function doResumableDownload({
     }
   }
 
-  // If final file already exists at correct size, return early (idempotent)
+  // Already complete: skip the transfer but still run onComplete so the caller can repair its record.
   const finalFileStats = await getFileStatsIfExists(filepath)
   if (finalFileStats && Number(finalFileStats.size) === totalBytes && totalBytes > 0 && !forceNew) {
+    if (onComplete) {
+      await onComplete(url, filepath, { alreadyComplete: true })
+    }
     return filepath
   }
 
@@ -125,7 +170,7 @@ export async function doResumableDownload({
   if (startByte === totalBytes && totalBytes > 0 && !forceNew) {
     await rename(tempPath, filepath)
     if (onComplete) {
-      await onComplete(url, filepath)
+      await onComplete(url, filepath, { alreadyComplete: false })
     }
     return filepath
   }
@@ -151,6 +196,20 @@ export async function doResumableDownload({
     appendMode = false
   }
 
+  // Refuse before writing anything when the rest of the file won't fit. Covers manual downloads
+  // and unattended content auto-updates alike (a 100 GB Wikipedia update at 3 AM must not fill
+  // the volume the database and Redis share). Unknown sizes and unreadable stats are not blocked.
+  if (totalBytes > 0) {
+    const remainingBytes = totalBytes - (supportsRangeRequests ? startByte : 0)
+    const freeBytes = await getFreeBytesAt(dirname)
+    if (freeBytes !== null && !hasRoomForDownload(remainingBytes, freeBytes)) {
+      throw new InsufficientDiskSpaceError(
+        `Not enough free disk space for ${path.basename(filepath)}: needs ${formatGiB(remainingBytes)} ` +
+          `plus ${formatGiB(DOWNLOAD_FREE_SPACE_HEADROOM_BYTES)} headroom, only ${formatGiB(freeBytes)} free.`
+      )
+    }
+  }
+
   // Add Range header if resuming
   if (supportsRangeRequests && startByte > 0) {
     headers.Range = `bytes=${startByte}-`
@@ -162,6 +221,7 @@ export async function doResumableDownload({
       headers,
       signal,
       timeout,
+      ...ssrfSafeRequestOptions,
     })
 
   let response = await fetchStream(headers)
@@ -170,9 +230,18 @@ export async function doResumableDownload({
     throw new Error(`Failed to download: HTTP ${response.status}`)
   }
 
-  // If we requested a range but the server returned 200 (ignored the Range header),
-  // appending would corrupt the .tmp file — delete it and restart from byte 0.
-  if (headers.Range && response.status === 200) {
+  // If we requested a range but the server returned 200 (ignored the Range header), or a 206 that
+  // does not continue our partial file, appending would corrupt the .tmp — delete it and restart.
+  if (
+    headers.Range &&
+    (response.status === 200 ||
+      !isMatchingResume(response.headers['content-range']?.toString(), startByte, totalBytes))
+  ) {
+    if (response.status === 206) {
+      logger.warn(
+        `[Download] Resume of ${filepath} got Content-Range "${response.headers['content-range']}" for a request from byte ${startByte}; restarting from scratch`
+      )
+    }
     response.data.destroy()
     await deleteFileIfExists(tempPath)
     startByte = 0
@@ -256,6 +325,18 @@ export async function doResumableDownload({
 
     writeStream.on('finish', async () => {
       clearStallTimer()
+      // A server that closes the connection cleanly before the end leaves a truncated file. Never
+      // install it: a short .tmp is kept so the next attempt resumes it, an oversized one is junk.
+      const completeness = checkDownloadedSize(downloadedBytes, totalBytes)
+      if (completeness !== 'complete') {
+        if (completeness === 'oversized') await deleteFileIfExists(tempPath)
+        reject(
+          new Error(
+            `Download incomplete: received ${downloadedBytes} of ${totalBytes} bytes (${completeness})`
+          )
+        )
+        return
+      }
       try {
         // Atomically move the completed .tmp file to the final path
         await rename(tempPath, filepath)
@@ -280,7 +361,7 @@ export async function doResumableDownload({
         })
       }
       if (onComplete) {
-        await onComplete(url, filepath)
+        await onComplete(url, filepath, { alreadyComplete: false })
       }
       resolve(filepath)
     })

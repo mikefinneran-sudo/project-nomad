@@ -7,12 +7,13 @@ titles, summaries, and content links. Output is a single static HTML
 file meant for `kiwix-serve --customIndex`.
 
 Usage:
-  python3 build_kiwix_index.py --library ~/kiwix/library.xml \
+  python3 build_kiwix_index.py --library ~/kiwix/library-nas-native.xml \
       --server http://localhost:8090 --out ~/kiwix/index.html
 """
 
 import argparse
 import html
+import json
 import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import date
@@ -43,6 +44,7 @@ def load_library(path):
         folder = parts[-2] if len(parts) >= 2 else "other"
         books[book.get("id")] = {
             "folder": folder,
+            "path": rel,
             "size": int(book.get("size", "0")) * 1024,  # library.xml stores KB
         }
     return books
@@ -92,7 +94,7 @@ def book_card(b):
 </li>"""
 
 
-def render(books):
+def render(books, update_status=""):
     groups = {}
     for b in books:
         groups.setdefault(b["folder"], []).append(b)
@@ -103,9 +105,10 @@ def render(books):
         name = SECTIONS.get(f, (f.title(), 99))[0]
         items = sorted(groups[f], key=lambda b: b["title"].lower())
         total = sum(b["size"] for b in items)
+        plural = "s" if len(items) != 1 else ""
         toc.append(f'<a href="#{esc(f)}">{esc(name)} <span>{len(items)}</span></a>')
         sections.append(
-            f'<section id="{esc(f)}"><h2>{esc(name)} <span>{len(items)} book{'s' if len(items) != 1 else ''} · {human_size(total)}</span></h2>'
+            f'<section id="{esc(f)}"><h2>{esc(name)} <span>{len(items)} book{plural} · {human_size(total)}</span></h2>'
             f'<ul class="books">{"".join(book_card(b) for b in items)}</ul></section>'
         )
 
@@ -150,7 +153,7 @@ td a {{ color:var(--accent); text-decoration:none; }}
 </style></head>
 <body><main>
 <h1>NOMAD Library</h1>
-<p class="sub">{len(books)} books · {total} · built {date.today().isoformat()} · <a href="#appendix">A–Z appendix</a> · <a href="/nojs">Kiwix library view</a></p>
+<p class="sub">{len(books)} books · {total} · built {date.today().isoformat()} · <a href="#appendix">A–Z appendix</a> · <a href="/nojs">Kiwix library view</a>{esc(update_status)}</p>
 <nav>{"".join(toc)}<a href="#appendix">A–Z</a></nav>
 {"".join(sections)}
 <section id="appendix"><h2>Appendix: all books A–Z <span>{len(books)}</span></h2>
@@ -160,19 +163,74 @@ td a {{ color:var(--accent); text-decoration:none; }}
 """
 
 
+def load_updates(path):
+    if path is not None:
+        try:
+            state = json.loads(path.expanduser().read_text(encoding="utf-8"))
+            if isinstance(state, dict):
+                return state
+        except (OSError, ValueError):
+            pass
+    return {}
+
+
+def update_status(state):
+    checked = state.get("checked")
+    count = state.get("outdated")
+    if type(count) is not int or count < 0 or not isinstance(checked, str):
+        return ""
+    try:
+        if date.fromisoformat(checked).isoformat() != checked:
+            return ""
+    except ValueError:
+        return ""
+    message = f"{count} newer editions waiting" if count else "All editions current"
+    return f" · {message}, checked {checked}"
+
+
+def hide_pending_duplicates(books, state, library, data):
+    pending = state.get("pending")
+    if not isinstance(pending, dict):
+        return books
+
+    def absolute(path):
+        path = library.parent / path
+        return path.parent.resolve() / path.name
+
+    listed = {absolute(book["path"]) for book in books}
+    duplicates = set()
+    for old, record in pending.items():
+        old = data / old
+        if old in listed and isinstance(record, dict) and record.get("filename"):
+            filename = record["filename"]
+            if isinstance(filename, str) and Path(filename).name == filename:
+                duplicates.add(old.with_name(filename))
+    return [book for book in books if absolute(book["path"]) not in duplicates]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--library", required=True, type=Path)
+    ap.add_argument("--data", type=Path, default=Path.home() / "NAS/archives/project-nomad-data")
     ap.add_argument("--server", default="http://localhost:8090")
     ap.add_argument("--out", required=True, type=Path)
+    ap.add_argument("--updates", type=Path)
     args = ap.parse_args()
 
-    lib = load_library(args.library.expanduser())
+    library = args.library.expanduser()
+    lib = load_library(library)
+    catalog = load_catalog(args.server)
+    if not catalog and lib:
+        raise SystemExit("Server catalog is empty while library.xml contains books; keeping existing index")
     books = []
-    for e in load_catalog(args.server):
-        meta = lib.get(e["id"], {"folder": "other", "size": 0})
-        books.append({**e, **meta})
-    args.out.expanduser().write_text(render(books), encoding="utf-8")
+    for e in catalog:
+        if e["id"] in lib:
+            books.append({**e, **lib[e["id"]]})
+    if len({book["id"] for book in books}) != len(lib):
+        raise SystemExit("Server catalog has not caught up with the native library; keeping existing index")
+    updates = load_updates(args.updates)
+    books = hide_pending_duplicates(books, updates, library, args.data.expanduser().resolve())
+    args.out.expanduser().write_text(render(books, update_status(updates)), encoding="utf-8")
     print(f"wrote {args.out} with {len(books)} books")
 
 

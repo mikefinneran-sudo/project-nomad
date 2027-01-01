@@ -1,4 +1,7 @@
-FROM node:22-slim AS base
+# 22.23.5 is the 11 Nov 2026 security release for the 22 line
+# Digest is the multi-arch index for node:22.23.5-slim, so a cached
+# node:22-slim from before that release cannot satisfy this build.
+FROM node:22.23.5-slim@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee AS base
 
 # Install bash & curl for entrypoint script compatibility, graphicsmagick for pdf2pic, and vips-dev & build-base for sharp 
 RUN apt-get update && apt-get install -y \
@@ -107,6 +110,10 @@ COPY README.md /app/README.md
 # Empty Calibre library, seeded into storage/books on Calibre-Web install
 # (see DockerService._runPreinstallActions__CalibreWeb)
 COPY install/calibre-empty-library/metadata.db /app/assets/calibre/metadata.db
+
+# Information Library dark mode, copied into storage/zim on startup
+# (see KiwixMigrationProvider and constants/kiwix.ts)
+COPY install/kiwix-theme /app/assets/kiwix-theme
 
 # Copy entrypoint script and ensure it's executable
 COPY install/entrypoint.sh /usr/local/bin/entrypoint.sh

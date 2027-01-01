@@ -76,6 +76,7 @@ export default class SettingsController {
     const aiAssistantCustomName = await KVStore.getValue('ai.assistantCustomName')
     const remoteOllamaUrl = await KVStore.getValue('ai.remoteOllamaUrl')
     const ollamaFlashAttention = await KVStore.getValue('ai.ollamaFlashAttention')
+    const manageRemoteModels = await KVStore.getValue('ai.manageRemoteModels')
     const autoThinking = await KVStore.getValue('ai.autoThinking')
     const tasksModel = await KVStore.getValue('ai.tasksModel')
     const ragEnabled = await KVStore.getValue('rag.enabled')
@@ -105,6 +106,7 @@ export default class SettingsController {
           aiAssistantCustomName: aiAssistantCustomName ?? '',
           remoteOllamaUrl: remoteOllamaUrl ?? '',
           ollamaFlashAttention: ollamaFlashAttention ?? true,
+          manageRemoteModels: manageRemoteModels ?? false,
           autoThinking: autoThinking ?? false,
           tasksModel: tasksModel ?? '',
           ragEnabled: ragEnabled ?? true,
@@ -162,10 +164,12 @@ export default class SettingsController {
     // so surface that to the UI to disable the field and explain the override.
     const envOverride = Boolean(env.get('INTERNET_STATUS_TEST_URL')?.trim())
     const internetStatusTestUrl = await KVStore.getValue('system.internetStatusTestUrl')
+    const serviceLogsUrl = await KVStore.getValue('ui.serviceLogsUrl')
     return inertia.render('settings/advanced', {
       advanced: {
         internetStatusTestUrl: internetStatusTestUrl ?? '',
         internetStatusTestUrlEnvOverride: envOverride,
+        serviceLogsUrl: serviceLogsUrl ?? '',
       },
     })
   }

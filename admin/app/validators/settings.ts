@@ -22,6 +22,9 @@ const HHMM_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/
  */
 export function validateSettingValue(key: KVStoreKey, value: unknown): string | null {
     switch (key) {
+        case 'ai.remoteOllamaUrl':
+            // Readable here (the chat UI uses it), but only configure-remote validates the URL.
+            return 'Remote Ollama URL cannot be set here. Use POST /api/ollama/configure-remote.'
         case 'autoUpdate.windowStart':
         case 'autoUpdate.windowEnd':
         case 'contentAutoUpdate.windowStart':
@@ -56,6 +59,39 @@ export function validateSettingValue(key: KVStoreKey, value: unknown): string | 
             }
             return null
         }
+        case 'ui.serviceLogsUrl': {
+            if (value === undefined || value === null) {
+                return null
+            }
+            if (typeof value !== 'string') {
+                return 'Service logs URL must be a string.'
+            }
+            // Empty clears the setting (reverts to the port-derived default). The Advanced
+            // page trims before submitting, so whitespace-only has to mean "clear" too.
+            const trimmed = value.trim()
+            if (trimmed === '') {
+                return null
+            }
+            // A bare host ("logs.lan", "10.0.0.5:9999") is accepted and normalized to
+            // http:// by normalizeCustomUrl before it becomes an href, so validate the
+            // same way rather than demanding a scheme. An explicitly declared
+            // non-http(s) scheme ("file://", "ftp://") is refused rather than silently
+            // reinterpreted as a hostname by that http:// prefix.
+            const isHttpUrl = /^https?:\/\//i.test(trimmed)
+            if (!isHttpUrl && /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+                return 'Service logs URL must use http or https.'
+            }
+            const withScheme = isHttpUrl ? trimmed : `http://${trimmed}`
+            try {
+                const url = new URL(withScheme)
+                if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+                    return 'Service logs URL must use http or https.'
+                }
+            } catch {
+                return 'Service logs URL must be a valid URL (e.g. "https://logs.example.com").'
+            }
+            return null
+        }
         case 'contentAutoUpdate.maxBytesPerWindow': {
             // Per-window download budget in bytes. 0 = unlimited.
             const num = Number(value)
@@ -66,9 +102,11 @@ export function validateSettingValue(key: KVStoreKey, value: unknown): string | 
         }
         case 'ai.contextWindow': {
             // "auto" (or empty) hands sizing to ContextWindowService. An explicit
-            // value is a *cap*, so it only ever lowers the resolved window — but it
-            // still has to be a real ladder rung, since a value the backend can't
-            // honour would silently fall back to the default and confuse the user.
+            // value is a *cap* against a local backend, so it only ever lowers the
+            // resolved window; against a remote backend, whose memory NOMAD cannot
+            // measure, it is used as chosen up to the model's limits (#1547). Either
+            // way it still has to be a real ladder rung, since a value the backend
+            // can't honour would silently fall back to the default and confuse the user.
             if (value === '' || value === 'auto' || value === undefined || value === null) {
                 return null
             }
