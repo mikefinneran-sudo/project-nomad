@@ -14,7 +14,7 @@ existing library XML, so keep both binaries on 3.8.2.
 | `~/kiwix/bin382/kiwix-serve` | Native server run by `com.waltersignal.kiwix-serve` on port 8090 |
 | `~/kiwix/bin382/kiwix-manage` | Adds and removes entries in the native library |
 | `~/kiwix/library-nas-native.xml` | Curated book list with absolute paths or paths relative to `~/kiwix` |
-| `~/kiwix/index.html` | Grouped index and A–Z book list |
+| `~/kiwix/index.html` | Front page, built from `front.html` and `photos/`; links refresh from the live catalog |
 | `~/kiwix/updates.json` | Pending replacements, quarantined editions, and the last check |
 | `~/kiwix/logs/` | Server, nightly, and watchdog logs |
 
@@ -32,7 +32,8 @@ existing library XML, so keep both binaries on 3.8.2.
    ```bash
    mkdir -p ~/kiwix/bin382 ~/kiwix/logs ~/Library/LaunchAgents
    cp kiwix-host/{health,nightly,watchdog}.sh ~/kiwix/
-   cp kiwix-host/{update_books,build_kiwix_index}.py ~/kiwix/
+   cp kiwix-host/{update_books,build_kiwix_index}.py kiwix-host/front.html ~/kiwix/
+   cp -R kiwix-host/photos ~/kiwix/
    cp kiwix-host/com.waltersignal.kiwix-*.plist ~/Library/LaunchAgents/
    ```
 
