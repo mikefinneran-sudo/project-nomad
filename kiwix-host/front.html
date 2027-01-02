@@ -30,6 +30,7 @@ nav{padding:0}nav div{flex-wrap:nowrap;overflow-x:auto}nav a{white-space:nowrap}
 <script>
 const TITLES={{TITLES}},$=i=>document.getElementById(i);
 const key=p=>p.split('/').pop().replace(/_?-?\d{4}-\d{2}(-\d{2})?[a-z]?$/,'');
+const VIEW={'maps_en_united-states-of-america':'#lat=38.5&lon=-96&zoom=4'};
 const shelf=k=>/^(osm-|maps_|usgs-)/.test(k)?'maps':'survival';
 // Links come from what the server holds right now, so a replaced edition or a new book is never a dead or missing link.
 fetch('/catalog/v2/entries?count=-1').then(r=>{if(!r.ok)throw 0;return r.text()}).then(t=>{
@@ -40,10 +41,10 @@ fetch('/catalog/v2/entries?count=-1').then(r=>{if(!r.ok)throw 0;return r.text()}
     if(c)live.set(key(c),{c,id:g('id').replace('urn:uuid:',''),t:g('title'),i:L.find(l=>(l.getAttribute('rel')||'').endsWith('thumbnail'))?.getAttribute('href')});
   }
   if(!live.size)return;
-  document.querySelectorAll('li[data-k]').forEach(li=>{const b=live.get(li.dataset.k);li.hidden=!b;if(b){li.dataset.id=b.id;li.firstChild.href=b.c;live.delete(li.dataset.k)}});
+  document.querySelectorAll('li[data-k]').forEach(li=>{const b=live.get(li.dataset.k);li.hidden=!b;if(b){li.dataset.id=b.id;li.firstChild.href=b.c+(VIEW[li.dataset.k]||'');live.delete(li.dataset.k)}});
   live.forEach((b,k)=>{
     const li=document.createElement('li'),a=document.createElement('a'),s=document.createElement('span'),u=$(shelf(k)).querySelector('ul');
-    li.dataset.k=k;li.dataset.id=b.id;a.href=b.c;s.textContent=TITLES[k]||b.t;
+    li.dataset.k=k;li.dataset.id=b.id;a.href=b.c+(VIEW[k]||'');s.textContent=TITLES[k]||b.t;
     const m=document.createElement(b.i?'img':'i');if(b.i){m.src=b.i;m.alt=''}a.append(m,s);li.append(a);
     const at=[...u.children].find(x=>x.textContent.toLowerCase()>s.textContent.toLowerCase());u.insertBefore(li,at||null);
   });
