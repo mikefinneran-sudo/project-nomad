@@ -7,6 +7,7 @@
     <array>
         <string>/Users/waltersignal2/kiwix/bin382/kiwix-serve</string>
         <string>--port=8090</string>
+        <string>--threads=24</string>
         <string>--library</string>
         <string>--monitorLibrary</string>
         <string>--customIndex</string>
