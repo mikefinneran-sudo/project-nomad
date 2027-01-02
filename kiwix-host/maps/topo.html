@@ -1,0 +1,39 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{STATE}} Topographic Maps</title>
+<style>
+*{box-sizing:border-box}html,body{height:100%;overflow:hidden}body{margin:0;display:flex;flex-direction:column;height:100dvh;background:#dfe5d6;color:#1f2a1c;font:16px/1.4 Georgia,"Times New Roman",serif}
+header{flex:none;z-index:5;background:#f6f3e6;border-bottom:3px double #7a5a34;padding:14px 20px;display:flex;gap:10px 24px;flex-wrap:wrap;align-items:center}
+h1{font-size:26px;margin:0;flex:1 1 260px}input{flex:1 1 180px;max-width:420px;min-width:0;font:17px Georgia,serif;padding:10px 12px;border:2px solid #7a5a34;border-radius:4px;background:#fff;color:inherit}
+#r{flex-basis:100%;display:flex;flex-wrap:wrap;gap:8px;max-height:30vh;overflow:auto}#r:empty{display:none}
+#r a{background:#fff;border:1px solid #b9a684;border-radius:4px;padding:7px 11px;color:#1f2a1c;text-decoration:none}#r small{font-size:14px;color:#5c4a2c}
+#m{flex:1;min-height:0;position:relative}#w{position:absolute;inset:0;overflow:auto;display:flex;touch-action:pan-x pan-y;cursor:grab}#w.d{cursor:grabbing;user-select:none}
+#g{--z:1;position:relative;flex:none;width:calc({{GW}}px*var(--z));height:calc({{GH}}px*var(--z));margin:auto}
+#g a{position:absolute;left:calc(var(--x)*var(--z));top:calc(var(--y)*var(--z));width:calc({{TW}}px*var(--z));height:calc({{TH}}px*var(--z));background:#cdd6bf center/100% 100%;box-shadow:inset 0 0 0 1px #fffbe9;overflow:hidden;text-decoration:none;-webkit-user-drag:none}
+#g span{position:absolute;left:0;right:0;bottom:0;background:#fffbe9e0;color:#1f2a1c;font:13px/1.15 Georgia,serif;padding:2px 3px;text-align:center}#g.o span{display:none}#g.o a{box-shadow:none}
+#g a:hover,#g a:focus{outline:3px solid #a3341f;z-index:2}#g.s a{opacity:.25}#g.s a.h{opacity:1;outline:3px solid #a3341f;z-index:1}
+#b{position:absolute;right:22px;top:14px;display:grid;box-shadow:0 1px 5px #0005}#b button{width:44px;height:44px;border:1px solid #7a5a34;margin-top:-1px;background:#fffdf5;color:#1f2a1c;font:bold 24px/1 Georgia,serif;cursor:pointer}#b button:hover{background:#f0e6cc}
+</style></head><body><header><h1>{{STATE}} Topographic Maps</h1><input id="q" type="search" placeholder="Town or county" aria-label="Town or county"><div id="r"></div></header>
+<div id="m"><div id="w"><div id="g"></div></div><div id="b"><button aria-label="Zoom in">+</button><button aria-label="Zoom out">&minus;</button></div></div><script>
+const TW={{TW}},TH={{TH}},C=((n,k,c,x,t,f,Y,y,S)=>n.map((m,i)=>({n:m,c:k[c[i]],y:y[i]||Y,x:x[i]*TW,t:t[i]*TH,f:f[i]||S+m.replace(/[^A-Za-z0-9-]+/g,'_')})))(...{{CELLS}}),$=i=>document.getElementById(i),g=$('g'),r=$('r'),q=$('q'),w=$('w'),GW={{GW}},GH={{GH}};
+const A=C.map(c=>{const a=document.createElement('a');a.href='maps/'+c.f+'.pdf';a.target='_blank';a.title=c.n+' ('+c.c+'), '+c.y;a.style.setProperty('--x',c.x+'px');a.style.setProperty('--y',c.t+'px');
+const s=document.createElement('span');s.textContent=c.n;a.append(s);g.append(a);return a});
+const o=new IntersectionObserver(e=>e.forEach(x=>{if(x.isIntersecting){const i=A.indexOf(x.target);x.target.style.backgroundImage='url("t/'+C[i].f+'.jpg")';o.unobserve(x.target)}}),{root:w,rootMargin:'300px'});A.forEach(a=>o.observe(a));
+let z=1,fit=true,W=0,H=0;
+const least=()=>Math.min(w.clientWidth/GW,w.clientHeight/GH)*.97;
+const draw=()=>{g.style.setProperty('--z',z);g.classList.toggle('o',TW*z<72)};
+function zoom(n,px,py){const b=w.getBoundingClientRect();px??=b.left+b.width/2;py??=b.top+b.height/2;let c=g.getBoundingClientRect();const fx=(px-c.left)/c.width,fy=(py-c.top)/c.height,l=least();
+z=Math.min(Math.max(n,l),Math.max(3,l));fit=z<=l*1.001;draw();c=g.getBoundingClientRect();w.scrollLeft+=c.left+fx*c.width-px;w.scrollTop+=c.top+fy*c.height-py}
+const show=a=>{w.scrollLeft=a.offsetLeft+a.offsetWidth/2-w.clientWidth/2;w.scrollTop=a.offsetTop+a.offsetHeight/2-w.clientHeight/2};
+new ResizeObserver(()=>{const x=w.scrollLeft+W/2,y=w.scrollTop+H/2;if(fit||z<least()){z=least();fit=true;draw()}else if(W){w.scrollLeft=x-w.clientWidth/2;w.scrollTop=y-w.clientHeight/2}W=w.clientWidth;H=w.clientHeight}).observe(w);
+const [p,m]=$('b').children;p.onclick=()=>zoom(z*1.6);m.onclick=()=>zoom(z/1.6);
+w.addEventListener('wheel',e=>{e.preventDefault();zoom(z*Math.exp(-Math.max(-120,Math.min(120,e.deltaY*(e.deltaMode?30:1)))*(e.ctrlKey?.01:.003)),e.clientX,e.clientY)},{passive:false});
+let D=null,moved=false;w.onpointerdown=e=>{moved=false;if(e.pointerType==='mouse'&&!e.button)D=[e.clientX,e.clientY,w.scrollLeft,w.scrollTop]};
+onpointermove=e=>{if(!D)return;const x=e.clientX-D[0],y=e.clientY-D[1];if(Math.abs(x)+Math.abs(y)>5){moved=true;w.classList.add('d')}if(moved){w.scrollLeft=D[2]-x;w.scrollTop=D[3]-y}};onpointerup=()=>{D=null;w.classList.remove('d')};
+g.ondragstart=e=>e.preventDefault();g.onclick=e=>{if(moved){e.preventDefault();moved=false}else if(e.detail&&TW*z<44){e.preventDefault();zoom(1,e.clientX,e.clientY)}};
+let P=0;const T=e=>{const[a,b]=e.touches;return[Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY),(a.clientX+b.clientX)/2,(a.clientY+b.clientY)/2]};
+w.addEventListener('touchstart',e=>{if(e.touches.length===2)P=T(e)[0]/z},{passive:true});w.addEventListener('touchmove',e=>{if(e.touches.length===2&&P){e.preventDefault();const[d,x,y]=T(e);zoom(d/P,x,y)}},{passive:false});
+q.oninput=()=>{const v=q.value.trim().toLowerCase();r.textContent='';g.classList.toggle('s',v.length>1);let first;
+const k=c=>c.c.toLowerCase().split(', ').includes(v)?0:c.n.toLowerCase().startsWith(v)?1:2;
+const F=C.map((c,i)=>[c,i]).filter(([c,i])=>{const h=v.length>1&&(c.n+' '+c.c).toLowerCase().includes(v);A[i].classList.toggle('h',h);return h}).sort((x,y)=>k(x[0])-k(y[0]));
+F.forEach(([c,i])=>{first=first||A[i];const a=document.createElement('a');a.href=A[i].href;a.target='_blank';a.textContent=c.n+' ';const s=document.createElement('small');s.textContent=c.c;a.append(s);r.append(a)});
+if(first){if(z<1)zoom(1);show(first)}else if(!v)zoom(0)};
+</script></body></html>

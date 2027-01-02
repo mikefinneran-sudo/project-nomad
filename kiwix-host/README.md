@@ -81,3 +81,15 @@ HTTP 200. If adding or opening a replacement fails, it opens the old edition
 as a control. A successful control allows quarantine as `.zim.bad`. A failed
 control stops the run with both copies preserved for the next attempt.
 A newer publisher edition clears the superseded quarantine.
+
+## Maps and manuals added 2027-01
+
+`maps/` holds the one-time jobs that added them. Live copies run from `~/kiwix/add`.
+
+- `topo.py OUTDIR STATE [LIMIT]` builds one book per state (IN, OH, MI, IL, KY) from
+  the USGS US Topo index, expected at `usgs/ustopo_current.csv` beside the script.
+  `topo.html` is the page inside each book. Needs `libzim` and `pillow`.
+- `home.sh` and `satellite.sh` download and add the rest; `start.py` runs them from
+  launchd under the Python that may read the NAS.
+- `zim_swap_page.py FILE PAGE SAVE` replaces a book's front page in place (Python
+  3.14). Run `zim_checksum.py FILE` afterwards, or the book fails verification.
